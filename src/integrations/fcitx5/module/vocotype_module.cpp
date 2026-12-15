@@ -10,6 +10,8 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdlib>
+#include <ctime>
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <iomanip>
@@ -61,6 +63,71 @@ constexpr uint64_t PTT_AUTOREPEAT_RELEASE_GRACE_US = 30000;
 constexpr uint64_t POLISH_POLL_INTERVAL_US = 100000;
 constexpr uint64_t FINAL_ASR_WATCHDOG_US = 120000000;
 constexpr uint64_t DUPLICATE_COMMIT_SUPPRESS_US = 250000;
+
+void rescueDictationAsync(std::string text, std::string source, bool copy_to_clipboard) {
+    if (text.empty()) {
+        return;
+    }
+    std::thread([text = std::move(text), source = std::move(source), copy_to_clipboard]() {
+        // 1. Append to ~/.local/share/vocotype/history.jsonl (0600) so dictation is NEVER lost
+        if (const char *home = std::getenv("HOME"); home && *home) {
+            std::error_code ec;
+            const auto dir = std::filesystem::path(home) / ".local/share/vocotype";
+            std::filesystem::create_directories(dir, ec);
+            const auto hist_path = dir / "history.jsonl";
+
+            std::time_t now_t = std::time(nullptr);
+            std::tm tm_buf{};
+            localtime_r(&now_t, &tm_buf);
+            char ts[32]{};
+            std::strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", &tm_buf);
+
+            nlohmann::json entry{
+                {"ts", ts},
+                {"source", source},
+                {"rescued_to_clipboard", copy_to_clipboard},
+                {"text", text},
+            };
+            const int fd = ::open(hist_path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+            if (fd >= 0) {
+                const std::string line = entry.dump() + "\n";
+                (void)::write(fd, line.data(), line.size());
+                ::close(fd);
+            }
+        }
+
+        // 2. When input focus was lost, copy to system clipboard (wl-copy / xclip) + notify
+        if (!copy_to_clipboard) {
+            return;
+        }
+        const bool is_wayland = std::getenv("WAYLAND_DISPLAY") != nullptr;
+        FILE *pipe = nullptr;
+        if (is_wayland) {
+            pipe = ::popen("wl-copy 2>/dev/null", "w");
+        }
+        if (!pipe) {
+            pipe = ::popen("xclip -selection clipboard 2>/dev/null", "w");
+        }
+        if (pipe) {
+            (void)std::fwrite(text.data(), 1, text.size(), pipe);
+            (void)::pclose(pipe);
+        }
+
+        // Non-intrusive desktop notification so user knows their speech was saved to clipboard
+        const std::string preview = text.size() > 72 ? (text.substr(0, 72) + "...") : text;
+        pid_t pid = ::fork();
+        if (pid == 0) {
+            ::execlp("notify-send", "notify-send", "-a", "VoCoType", "-t", "4000",
+                     "焦点已切换 · 语音已自动存入剪贴板",
+                     ("直接按 Ctrl+V 即可粘贴：" + preview).c_str(),
+                     static_cast<char *>(nullptr));
+            _exit(0);
+        } else if (pid > 0) {
+            int status = 0;
+            (void)::waitpid(pid, &status, 0);
+        }
+    }).detach();
+}
 
 #if VOCOTYPE_HAS_STANDARD_PATHS
 constexpr auto CONFIG_PATH_TYPE = fcitx::StandardPathsType::PkgConfig;
@@ -892,13 +959,11 @@ void VoCoTypeModule::handleKeyEvent(fcitx::KeyEvent &event) {
         return;
     }
     if ((transcription_start_pending_ || !active_polish_task_id_.empty()) &&
-        !event.isRelease()) {
+        !event.isRelease() && key.sym() == FcitxKey_Escape) {
         cancelActivePolishTask();
         clearOwnedUI(ic);
-        if (key.sym() == FcitxKey_Escape) {
-            event.filterAndAccept();
-            return;
-        }
+        event.filterAndAccept();
+        return;
     }
 
   if (event.isRelease()) {
@@ -972,14 +1037,22 @@ void VoCoTypeModule::handleFocusOut(fcitx::InputContextEvent &event) {
     }
 
     cancelActiveVoiceEditTask();
-    cancelActivePolishTask();
     edit_hint_timer_.reset();
     cancelPendingPttRelease();
     if (is_recording_) {
-    FCITX_INFO()
-        << "Input focus changed while recording; cancelling VoCoType session";
-        stopRecording(false);
-        active_ic_ = fcitx::TrackableObjectReference<fcitx::InputContext>();
+        // Focus changed (e.g. sudden popup or click) while holding F9:
+        // NEVER discard what the user already spoke! Transcribe and rescue to clipboard.
+        FCITX_INFO()
+            << "Input focus changed while recording; salvaging VoCoType audio to clipboard/history";
+        const bool was_edit = recording_edit_mode_;
+        stopRecording(!was_edit);
+        clearOwnedUI(active);
+    } else if (transcription_start_pending_ || !active_polish_task_id_.empty()) {
+        // Recognition is already in flight ("识别中"): clear UI on old IC,
+        // DO NOT cancel the task — let it complete and rescue to clipboard + history!
+        FCITX_INFO()
+            << "Input focus lost while recognition in flight; will rescue result to clipboard";
+        clearOwnedUI(active);
     } else {
         cancelPendingRecordingStart();
         clearOwnedUI(active);
@@ -1446,7 +1519,7 @@ void VoCoTypeModule::stopRecording(bool transcribe) {
                 const bool current =
                     transcription_start_pending_ && session_id != 0 &&
                     session_id == active_voice_session_id_;
-                if (!ic_ptr || !ic_ptr->hasFocus() || !current) {
+                if (!current) {
                     if (start_result.success && !start_result.task_id.empty()) {
                         const std::string socket_path = backend_socket_path_;
                         const std::string task_id = start_result.task_id;
@@ -1454,12 +1527,6 @@ void VoCoTypeModule::stopRecording(bool transcribe) {
                             IPCClient client(socket_path);
                             (void)client.cancelPolishTask(task_id);
                         }).detach();
-                    }
-                    if (current) {
-                        transcription_start_pending_ = false;
-                        active_voice_session_id_ = 0;
-                        active_ic_ =
-                            fcitx::TrackableObjectReference<fcitx::InputContext>();
                     }
                     return;
                 }
@@ -1470,9 +1537,11 @@ void VoCoTypeModule::stopRecording(bool transcribe) {
                                        session_id);
                 } else {
                     active_voice_session_id_ = 0;
-                    showError(ic_ptr,
-                              start_result.error.empty() ? "转录启动失败"
-                                                         : start_result.error);
+                    if (ic_ptr && ic_ptr->hasFocus()) {
+                        showError(ic_ptr,
+                                  start_result.error.empty() ? "转录启动失败"
+                                                             : start_result.error);
+                    }
                     active_ic_ =
                         fcitx::TrackableObjectReference<fcitx::InputContext>();
                 }
@@ -1715,16 +1784,19 @@ void VoCoTypeModule::startPolishPolling(fcitx::InputContext *ic,
     active_polish_started_us_ = fcitx::now(CLOCK_MONOTONIC);
     polish_poll_in_flight_ = false;
     polish_poll_timer_.reset();
-    if (accept_rough_requested_) {
-        // Keep the "commit rough text when ready" notice on screen.
-    } else if (ultra_minimal_panel_) {
-        startPanelAnimation(ic, PanelAnimationKind::Processing);
-    } else {
-        showPanelMessage(
-            ic, polish_enabled ? "⏳ 识别中"
-                               : "⏳ 识别中（按 Esc 或继续输入可取消）");
+    if (ic && ic->hasFocus()) {
+        if (accept_rough_requested_) {
+            // Keep the "commit rough text when ready" notice on screen.
+        } else if (ultra_minimal_panel_) {
+            startPanelAnimation(ic, PanelAnimationKind::Processing);
+        } else {
+            showPanelMessage(
+                ic, polish_enabled ? "⏳ 识别中"
+                                   : "⏳ 识别中（按 Esc 可取消）");
+        }
     }
-    schedulePolishPoll(ic->watch());
+    schedulePolishPoll(ic ? ic->watch()
+                          : fcitx::TrackableObjectReference<fcitx::InputContext>());
 }
 
 void VoCoTypeModule::schedulePolishPoll(
@@ -1789,10 +1861,6 @@ void VoCoTypeModule::schedulePolishPoll(
                             return;
                         }
                         polish_poll_in_flight_ = false;
-                        if (!target || !target->hasFocus()) {
-                            cancelActivePolishTask();
-                            return;
-                        }
                         handlePolishPollResult(target, result);
                     });
             }).detach();
@@ -1820,11 +1888,15 @@ void VoCoTypeModule::handlePolishPollResult(
         active_polish_started_us_ = 0;
         polish_poll_timer_.reset();
         active_voice_session_id_ = 0;
-        showError(ic,
-                  result.error.empty()
-                      ? (polish_enabled ? "润色任务失败" : "识别任务失败")
-                      : result.error,
-                  fallback);
+        if (ic && ic->hasFocus()) {
+            showError(ic,
+                      result.error.empty()
+                          ? (polish_enabled ? "润色任务失败" : "识别任务失败")
+                          : result.error,
+                      fallback);
+        } else if (!fallback.empty()) {
+            commitText(nullptr, fallback, strip_trailing_period_on_commit_);
+        }
         return;
     }
 
@@ -1863,7 +1935,7 @@ void VoCoTypeModule::handlePolishPollResult(
         active_voice_session_id_ = 0;
         if (!final_text.empty()) {
             commitText(ic, final_text, strip_trailing_period_on_commit_);
-        } else {
+        } else if (ic) {
             clearOwnedUI(ic);
         }
         active_ic_ = fcitx::TrackableObjectReference<fcitx::InputContext>();
@@ -1895,14 +1967,20 @@ void VoCoTypeModule::handlePolishPollResult(
         active_polish_after_seq_ = 0;
         active_polish_started_us_ = 0;
         active_voice_session_id_ = 0;
-        showError(ic, error, fallback);
+        if (ic && ic->hasFocus()) {
+            showError(ic, error, fallback);
+        } else if (!fallback.empty()) {
+            commitText(nullptr, fallback, strip_trailing_period_on_commit_);
+        }
         return;
     }
 
-    if (polish_enabled && !ultra_minimal_panel_ && !accept_rough_requested_) {
+    if (ic && ic->hasFocus() && polish_enabled && !ultra_minimal_panel_ &&
+        !accept_rough_requested_) {
         showPolishProgress(ic, active_polish_preview_, active_polish_original_);
     }
-    schedulePolishPoll(ic->watch());
+    schedulePolishPoll(ic ? ic->watch()
+                          : fcitx::TrackableObjectReference<fcitx::InputContext>());
 }
 
 void VoCoTypeModule::showPolishProgress(fcitx::InputContext *ic,
@@ -2200,15 +2278,29 @@ bool VoCoTypeModule::handlePendingFallbackKey(fcitx::KeyEvent &event) {
 void VoCoTypeModule::commitText(fcitx::InputContext *ic,
                                 const std::string &text,
                                 bool strip_trailing_period) {
-    if (!ic || !ic->hasFocus()) {
+    if (text.empty()) {
         return;
     }
-  const std::string commit_text =
-      strip_trailing_period ? stripTrailingCommitPeriod(text) : text;
-  const std::string formatted_text = config_.spaceBetweenCjkAndAscii.value()
-                                         ? vocotype::common::space_between_cjk_and_ascii(
-                                               commit_text)
-                                         : commit_text;
+    const std::string commit_text =
+        strip_trailing_period ? stripTrailingCommitPeriod(text) : text;
+    const std::string formatted_text =
+        config_.spaceBetweenCjkAndAscii.value()
+            ? vocotype::common::space_between_cjk_and_ascii(commit_text)
+            : commit_text;
+    if (formatted_text.empty()) {
+        return;
+    }
+
+    if (!ic || !ic->hasFocus()) {
+        // Focus was lost (user clicked elsewhere or popup appeared):
+        // Rescue immediately to system clipboard AND persistent history!
+        if (ic) {
+            clearOwnedUI(ic);
+        }
+        rescueDictationAsync(formatted_text, "fcitx5_f9_rescued", true);
+        return;
+    }
+
     const uint64_t now = fcitx::now(CLOCK_MONOTONIC);
     const std::string program = ic->program();
     const std::string frontend = ic->frontend() ? ic->frontend() : "";
@@ -2221,6 +2313,8 @@ void VoCoTypeModule::commitText(fcitx::InputContext *ic,
 
     clearOwnedUI(ic);
     ic->commitString(formatted_text);
+    // Always persist to history.jsonl even on normal commit (without touching clipboard)
+    rescueDictationAsync(formatted_text, "fcitx5_f9", false);
 
     last_committed_ic_ = ic;
     last_committed_program_ = program;
